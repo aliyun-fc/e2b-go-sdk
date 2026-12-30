@@ -100,6 +100,7 @@ func run() int {
 		fn   func() error
 	}{
 		{name: "commands", fn: run.verifyCommands},
+		{name: "8 MiB command output", fn: run.verifyLongCommandOutput},
 		{name: "filesystem", fn: run.verifyFilesystem},
 		{name: "watch", fn: run.verifyWatch},
 		{name: "pty", fn: run.verifyPTY},
@@ -285,37 +286,44 @@ func (r *e2eRun) verifyCommands() error {
 	}
 	if err := stdin.SendStdin(r.ctx, []byte("stdin-ok\n")); err != nil {
 		_, _ = stdin.Kill(context.Background())
-		return err
+		return fmt.Errorf("send stdin to pid %d: %w", stdin.PID(), err)
 	}
 	if err := stdin.CloseStdin(r.ctx); err != nil {
 		_, _ = stdin.Kill(context.Background())
-		return err
+		return fmt.Errorf("close stdin for pid %d: %w", stdin.PID(), err)
 	}
 	result, err = stdin.Wait(r.ctx)
 	if err != nil {
-		return err
+		return fmt.Errorf("wait for stdin test pid %d: %w", stdin.PID(), err)
 	}
 	if strings.TrimSpace(result.Stdout) != "stdin-ok" {
 		return fmt.Errorf("stdin stdout=%q", result.Stdout)
 	}
 
-	reconnect, err := r.sandbox.Commands.Start(r.ctx, "sleep 5; echo reconnect-ok", e2b.WithCommandTimeout(20*time.Second))
+	// Keep the process alive until Connect returns, even when CI is slow.
+	reconnect, err := r.sandbox.Commands.Start(r.ctx, `read -r line && printf '%s' "$line"`,
+		e2b.WithCommandStdin(true), e2b.WithCommandTimeout(60*time.Second),
+	)
 	if err != nil {
-		return err
+		return fmt.Errorf("start legacy reconnect command: %w", err)
 	}
 	pid := reconnect.PID()
 	if err := reconnect.Disconnect(); err != nil {
-		return err
+		return fmt.Errorf("disconnect pid %d before legacy reconnect: %w", pid, err)
 	}
-	reattached, err := r.sandbox.Commands.Connect(r.ctx, pid, 20*time.Second)
+	reattached, err := r.sandbox.Commands.Connect(r.ctx, pid, 60*time.Second)
 	if err != nil {
-		return err
+		return fmt.Errorf("legacy reconnect to pid %d: %w", pid, err)
+	}
+	defer func() { _ = reattached.Disconnect() }()
+	if err := reattached.SendStdin(r.ctx, []byte("reconnect-ok\n")); err != nil {
+		return fmt.Errorf("send stdin after legacy reconnect to pid %d: %w", pid, err)
 	}
 	result, err = reattached.Wait(r.ctx)
 	if err != nil {
-		return err
+		return fmt.Errorf("wait after legacy reconnect to pid %d: %w", pid, err)
 	}
-	if !strings.Contains(result.Stdout, "reconnect-ok") {
+	if result.Stdout != "reconnect-ok" {
 		return fmt.Errorf("reconnected stdout=%q", result.Stdout)
 	}
 
@@ -382,7 +390,7 @@ func (r *e2eRun) verifyReconnectWithoutOutputRetention() error {
 	if err != nil {
 		return fmt.Errorf("reconnect without retention: %w", err)
 	}
-	defer handle.Disconnect()
+	defer func() { _ = handle.Disconnect() }()
 	if err := handle.SendStdin(ctx, []byte("reconnect-stdout\n")); err != nil {
 		return fmt.Errorf("send stdin after reconnect: %w", err)
 	}
@@ -405,6 +413,44 @@ func (r *e2eRun) verifyReconnectWithoutOutputRetention() error {
 	}
 	if result != (e2b.CommandResult{}) || stdout.String() != "reconnect-stdout" || stderr.String() != "reconnect-stderr" {
 		return fmt.Errorf("reconnect without retention result=%+v stdout=%q stderr=%q", result, stdout.String(), stderr.String())
+	}
+	return nil
+}
+
+func (r *e2eRun) verifyLongCommandOutput() error {
+	const bytesPerStream = 4 << 20
+	const timeout = 2 * time.Minute
+	ctx, cancel := context.WithTimeout(r.ctx, timeout)
+	defer cancel()
+
+	cmd := fmt.Sprintf("head -c %d /dev/zero && head -c %d /dev/zero >&2", bytesPerStream, bytesPerStream)
+	handle, err := r.sandbox.Commands.Start(ctx, cmd, e2b.WithRetainOutput(false), e2b.WithCommandTimeout(timeout))
+	if err != nil {
+		return fmt.Errorf("start 8 MiB output command: %w", err)
+	}
+	defer func() { _ = handle.Disconnect() }()
+
+	var stdoutBytes, stderrBytes int
+	for {
+		output, err := handle.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("read long output after %d stdout bytes and %d stderr bytes: %w", stdoutBytes, stderrBytes, err)
+		}
+		stdoutBytes += len(output.Stdout)
+		stderrBytes += len(output.Stderr)
+	}
+	result, err := handle.Wait(ctx)
+	if err != nil {
+		return fmt.Errorf("wait for 8 MiB output command: %w", err)
+	}
+	if stdoutBytes != bytesPerStream || stderrBytes != bytesPerStream {
+		return fmt.Errorf("long output stdout=%d bytes stderr=%d bytes, want %d bytes per stream", stdoutBytes, stderrBytes, bytesPerStream)
+	}
+	if result.ExitCode != 0 || result.Stdout != "" || result.Stderr != "" {
+		return fmt.Errorf("long output result exit=%d retained stdout=%d bytes stderr=%d bytes", result.ExitCode, len(result.Stdout), len(result.Stderr))
 	}
 	return nil
 }

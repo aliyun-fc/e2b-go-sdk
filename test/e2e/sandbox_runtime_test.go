@@ -65,6 +65,7 @@ func TestSandboxRuntimeModules(t *testing.T) {
 		fn   func() error
 	}{
 		{name: "commands", fn: run.verifyCommands},
+		{name: "long_command_output", fn: run.verifyLongCommandOutput},
 		{name: "filesystem", fn: run.verifyFilesystem},
 		{name: "filesystem_watch", fn: run.verifyWatch},
 		{name: "pty", fn: run.verifyPTY},
