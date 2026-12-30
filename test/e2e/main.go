@@ -260,7 +260,10 @@ func (r *e2eRun) verifyCommands() error {
 
 	var streamedStdout strings.Builder
 	var streamedStderr strings.Builder
-	handle, err := r.sandbox.Commands.Start(r.ctx, "for i in 1 2 3; do echo out-$i; echo err-$i >&2; sleep 0.1; done")
+	handle, err := r.sandbox.Commands.Start(r.ctx,
+		"for i in 1 2 3; do echo out-$i; echo err-$i >&2; sleep 0.1; done",
+		e2b.WithRetainOutput(false),
+	)
 	if err != nil {
 		return err
 	}
@@ -272,8 +275,8 @@ func (r *e2eRun) verifyCommands() error {
 	if err != nil {
 		return err
 	}
-	if result.ExitCode != 0 || !strings.Contains(streamedStdout.String(), "out-3") || !strings.Contains(streamedStderr.String(), "err-3") {
-		return fmt.Errorf("stream result=%+v stdout=%q stderr=%q", result, streamedStdout.String(), streamedStderr.String())
+	if result != (e2b.CommandResult{}) || streamedStdout.String() != "out-1\nout-2\nout-3\n" || streamedStderr.String() != "err-1\nerr-2\nerr-3\n" {
+		return fmt.Errorf("stream without retention result=%+v stdout=%q stderr=%q", result, streamedStdout.String(), streamedStderr.String())
 	}
 
 	stdin, err := r.sandbox.Commands.Start(r.ctx, "cat", e2b.WithCommandStdin(true), e2b.WithCommandTimeout(20*time.Second))
@@ -344,6 +347,64 @@ func (r *e2eRun) verifyCommands() error {
 	}
 	if exitErr.Result.ExitCode != 7 || !strings.Contains(exitErr.Result.Stderr, "expected-failure") {
 		return fmt.Errorf("exit error result=%+v", exitErr.Result)
+	}
+
+	streamedStderr.Reset()
+	result, err = r.sandbox.Commands.Run(r.ctx, "printf 'expected-failure' >&2; exit 7",
+		e2b.WithRetainOutput(false),
+		e2b.WithStderrHandler(func(chunk string) { streamedStderr.WriteString(chunk) }),
+	)
+	exitErr = nil
+	if !errors.As(err, &exitErr) {
+		return fmt.Errorf("non-zero command without retention error=%T %v, want CommandExitError", err, err)
+	}
+	if result.ExitCode != 7 || result.Stdout != "" || result.Stderr != "" || exitErr.Result != result || streamedStderr.String() != "expected-failure" {
+		return fmt.Errorf("non-zero command without retention result=%+v exit error result=%+v streamed stderr=%q", result, exitErr.Result, streamedStderr.String())
+	}
+
+	return r.verifyReconnectWithoutOutputRetention()
+}
+
+func (r *e2eRun) verifyReconnectWithoutOutputRetention() error {
+	ctx, cancel := context.WithTimeout(r.ctx, 30*time.Second)
+	defer cancel()
+
+	// Block on stdin so output cannot race with reattachment.
+	handle, err := r.sandbox.Commands.Start(ctx, `read -r line && printf '%s' "$line" && printf 'reconnect-stderr' >&2`, e2b.WithCommandStdin(true))
+	if err != nil {
+		return fmt.Errorf("start command for reconnect: %w", err)
+	}
+	if err := handle.Disconnect(); err != nil {
+		return fmt.Errorf("disconnect command for reconnect: %w", err)
+	}
+
+	handle, err = r.sandbox.Commands.ConnectWithOptions(ctx, handle.PID(), e2b.WithRetainOutput(false))
+	if err != nil {
+		return fmt.Errorf("reconnect without retention: %w", err)
+	}
+	defer handle.Disconnect()
+	if err := handle.SendStdin(ctx, []byte("reconnect-stdout\n")); err != nil {
+		return fmt.Errorf("send stdin after reconnect: %w", err)
+	}
+
+	var stdout, stderr strings.Builder
+	for {
+		output, err := handle.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("read output after reconnect: %w", err)
+		}
+		stdout.WriteString(output.Stdout)
+		stderr.WriteString(output.Stderr)
+	}
+	result, err := handle.Wait(ctx)
+	if err != nil {
+		return fmt.Errorf("wait after reconnect: %w", err)
+	}
+	if result != (e2b.CommandResult{}) || stdout.String() != "reconnect-stdout" || stderr.String() != "reconnect-stderr" {
+		return fmt.Errorf("reconnect without retention result=%+v stdout=%q stderr=%q", result, stdout.String(), stderr.String())
 	}
 	return nil
 }
