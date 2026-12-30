@@ -300,6 +300,38 @@ func TestCommandsRunNonZeroExitReturnsError(t *testing.T) {
 	}
 }
 
+func TestCommandsRunWithoutRetainingOutput(t *testing.T) {
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return pcovCmdStreamResponse(t,
+			`{"event":{"start":{"pid":33}}}`,
+			`{"event":{"data":{"stdout":"5Li="}}}`,
+			`{"event":{"data":{"stderr":"ZXJy"}}}`,
+			`{"event":{"data":{"stdout":"lg=="}}}`,
+			`{"event":{"data":{"stderr":"5A=="}}}`,
+			`{"event":{"end":{"exitCode":2,"error":"failed"}}}`,
+		), nil
+	})
+	sandbox := pcovCmdSandbox(mustTestClient(t, transport), "0.6.4")
+
+	var stdout, stderr string
+	result, err := sandbox.Commands.Run(context.Background(), "false",
+		WithRetainOutput(false),
+		WithStdoutHandler(func(chunk string) { stdout += chunk }),
+		WithStderrHandler(func(chunk string) { stderr += chunk }),
+	)
+	if stdout != "世" || stderr != "err\uFFFD" {
+		t.Errorf("callbacks = %q, %q; want %q, %q", stdout, stderr, "世", "err\uFFFD")
+	}
+	want := CommandResult{ExitCode: 2, Error: "failed"}
+	if result != want {
+		t.Errorf("Run result = %+v, want %+v", result, want)
+	}
+	var exitErr *CommandExitError
+	if !errors.As(err, &exitErr) || exitErr.Result != want {
+		t.Errorf("Run error = %#v, want CommandExitError with result %+v", err, want)
+	}
+}
+
 func TestCommandsRunStartError(t *testing.T) {
 	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		return jsonResponse(http.StatusInternalServerError, "boom", nil), nil
@@ -317,7 +349,11 @@ func TestCommandsConnectReturnsHandle(t *testing.T) {
 		if r.URL.Path != "/process.Process/Connect" {
 			t.Fatalf("path = %s", r.URL.Path)
 		}
-		return pcovCmdStreamResponse(t, `{"event":{"start":{"pid":44}}}`), nil
+		return pcovCmdStreamResponse(t,
+			`{"event":{"start":{"pid":44}}}`,
+			`{"event":{"data":{"stdout":"b3V0"}}}`,
+			`{"event":{"end":{"exitCode":0}}}`,
+		), nil
 	})
 	sandbox := pcovCmdSandbox(mustTestClient(t, transport), "0.6.4")
 
@@ -328,6 +364,63 @@ func TestCommandsConnectReturnsHandle(t *testing.T) {
 	defer func() { _ = handle.Disconnect() }()
 	if handle.PID() != 44 {
 		t.Fatalf("PID = %d", handle.PID())
+	}
+	if result, err := handle.Wait(context.Background()); err != nil || result.Stdout != "out" {
+		t.Fatalf("Wait = %+v, %v; want retained stdout", result, err)
+	}
+}
+
+func TestCommandsReconnectWithoutRetainingOutput(t *testing.T) {
+	startClosed := make(chan struct{})
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/process.Process/Start":
+			res := pcovCmdStreamResponse(t,
+				`{"event":{"start":{"pid":44}}}`,
+				`{"event":{"data":{"stdout":"YmVmb3Jl"}}}`,
+			)
+			res.Body = &closeNotifyReadCloser{Reader: res.Body, closed: startClosed}
+			return res, nil
+		case "/process.Process/Connect":
+			if got := r.Header.Get("Connect-Timeout-Ms"); got != "2000" {
+				t.Errorf("Connect-Timeout-Ms = %q, want 2000", got)
+			}
+			return pcovCmdStreamResponse(t,
+				`{"event":{"start":{"pid":44}}}`,
+				`{"event":{"data":{"stdout":"YWZ0ZXI="}}}`,
+				`{"event":{"end":{"exitCode":0}}}`,
+			), nil
+		default:
+			t.Errorf("unexpected RPC: %s", r.URL.Path)
+			return nil, errors.New("unexpected RPC")
+		}
+	})
+	sandbox := pcovCmdSandbox(mustTestClient(t, transport), "0.6.4")
+	ctx := context.Background()
+	handle, err := sandbox.Commands.Start(ctx, "long job", WithRetainOutput(false))
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if out, err := handle.Next(); err != nil || out.Stdout != "before" {
+		t.Fatalf("Next = %+v, %v; want stdout before disconnect", out, err)
+	}
+	if err := handle.Disconnect(); err != nil {
+		t.Fatalf("Disconnect: %v", err)
+	}
+	select {
+	case <-startClosed:
+	default:
+		t.Fatal("Disconnect did not close the original stream")
+	}
+
+	handle, err = sandbox.Commands.ConnectWithOptions(ctx, handle.PID(), WithRetainOutput(false), WithCommandTimeout(2*time.Second))
+	if err != nil {
+		t.Fatalf("ConnectWithOptions: %v", err)
+	}
+	var stdout string
+	result, err := handle.Wait(ctx, WithWaitStdout(func(chunk string) { stdout += chunk }))
+	if err != nil || result != (CommandResult{}) || stdout != "after" {
+		t.Fatalf("Wait = %+v, %v; stdout callback = %q; want success and streamed output only after reconnect", result, err, stdout)
 	}
 }
 
@@ -381,6 +474,55 @@ func TestCommandHandleNextReturnsEvents(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Next drain: %v", err)
 		}
+	}
+}
+
+func TestCommandHandleNextDoesNotAccumulateLongOutput(t *testing.T) {
+	const frameCount = 256
+	chunk := bytes.Repeat([]byte("x"), 32<<10)
+	encoded := base64.StdEncoding.EncodeToString(chunk)
+	stdoutFrame := testConnectEnvelope(t, `{"event":{"data":{"stdout":"`+encoded+`"}}}`)
+	stderrFrame := testConnectEnvelope(t, `{"event":{"data":{"stderr":"`+encoded+`"}}}`)
+	frames := []io.Reader{bytes.NewReader(testConnectEnvelope(t, `{"event":{"start":{"pid":5}}}`))}
+	for i := 0; i < frameCount; i++ {
+		frame := stdoutFrame
+		if i%2 != 0 {
+			frame = stderrFrame
+		}
+		frames = append(frames, bytes.NewReader(frame))
+	}
+	frames = append(frames, bytes.NewReader(testConnectEnvelope(t, `{"event":{"end":{"exitCode":0}}}`)))
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/connect+json"}},
+			Body:       io.NopCloser(io.MultiReader(frames...)),
+		}, nil
+	})
+	sandbox := pcovCmdSandbox(mustTestClient(t, transport), "0.6.4")
+	ctx := context.Background()
+	handle, err := sandbox.Commands.Start(ctx, "long job", WithRetainOutput(false))
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = handle.Disconnect() }()
+
+	text := string(chunk)
+	for i := 0; i < frameCount; i++ {
+		want := CommandOutput{Stdout: text}
+		if i%2 != 0 {
+			want = CommandOutput{Stderr: text}
+		}
+		out, err := handle.Next()
+		if err != nil || out.Stdout != want.Stdout || out.Stderr != want.Stderr {
+			t.Fatalf("Next at frame %d: stdout length %d, stderr length %d, error %v", i, len(out.Stdout), len(out.Stderr), err)
+		}
+		if handle.stdout.Cap() != 0 || handle.stderr.Cap() != 0 {
+			t.Fatalf("frame %d: stdout/stderr buffer capacities = %d/%d, want 0/0", i, handle.stdout.Cap(), handle.stderr.Cap())
+		}
+	}
+	if result, err := handle.Wait(ctx); err != nil || result != (CommandResult{}) {
+		t.Fatalf("Wait = %+v, %v; want success and no retained output", result, err)
 	}
 }
 

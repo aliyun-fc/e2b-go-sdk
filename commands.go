@@ -129,14 +129,24 @@ func (c *Commands) Start(ctx context.Context, cmd string, opts ...CommandOption)
 		stream.Close()
 		return nil, err
 	}
+	handle.discardOutput = options.discardOutput
 	return handle, nil
 }
 
 // Connect attaches to an existing command by PID.
 func (c *Commands) Connect(ctx context.Context, pid int, timeout time.Duration, requestTimeout ...time.Duration) (*CommandHandle, error) {
+	return c.connect(ctx, pid, commandOptions{timeout: timeout, requestTimeout: firstDuration(requestTimeout)})
+}
+
+// ConnectWithOptions attaches by PID and accepts WithRetainOutput, WithCommandTimeout, and WithCommandRequestTimeout.
+func (c *Commands) ConnectWithOptions(ctx context.Context, pid int, opts ...CommandOption) (*CommandHandle, error) {
+	return c.connect(ctx, pid, commandOptionsFrom(opts...))
+}
+
+func (c *Commands) connect(ctx context.Context, pid int, options commandOptions) (*CommandHandle, error) {
 	req := map[string]any{"process": map[string]int{"pid": pid}}
 	extra := map[string]string{keepalivePingHeader: strconv.Itoa(keepalivePingIntervalSec)}
-	stream, err := c.sandbox.connectServerStream(ctx, "process.Process", "Connect", req, nil, timeout, firstDuration(requestTimeout), extra)
+	stream, err := c.sandbox.connectServerStream(ctx, "process.Process", "Connect", req, nil, options.timeout, options.requestTimeout, extra)
 	if err != nil {
 		return nil, err
 	}
@@ -145,6 +155,7 @@ func (c *Commands) Connect(ctx context.Context, pid int, timeout time.Duration, 
 		stream.Close()
 		return nil, err
 	}
+	handle.discardOutput = options.discardOutput
 	return handle, nil
 }
 
@@ -154,6 +165,7 @@ type CommandHandle struct {
 	stream        *connectStream
 	commands      *Commands
 	pty           *Pty
+	discardOutput bool
 	stdout        strings.Builder
 	stderr        strings.Builder
 	stdoutPending []byte
@@ -283,14 +295,16 @@ func (h *CommandHandle) nextEvent() (CommandOutput, error) {
 		pty := decodeProtoBytes(event.Data.Pty)
 		output := CommandOutput{}
 		if len(stdout) > 0 {
-			text := decodeUTF8Chunk(&h.stdoutPending, stdout, false)
-			h.stdout.WriteString(text)
-			output.Stdout = text
+			output.Stdout = decodeUTF8Chunk(&h.stdoutPending, stdout, false)
+			if !h.discardOutput {
+				h.stdout.WriteString(output.Stdout)
+			}
 		}
 		if len(stderr) > 0 {
-			text := decodeUTF8Chunk(&h.stderrPending, stderr, false)
-			h.stderr.WriteString(text)
-			output.Stderr = text
+			output.Stderr = decodeUTF8Chunk(&h.stderrPending, stderr, false)
+			if !h.discardOutput {
+				h.stderr.WriteString(output.Stderr)
+			}
 		}
 		if len(pty) > 0 {
 			output.Pty = pty
@@ -303,8 +317,10 @@ func (h *CommandHandle) nextEvent() (CommandOutput, error) {
 		h.finished = true
 		stdoutFlush := decodeUTF8Chunk(&h.stdoutPending, nil, true)
 		stderrFlush := decodeUTF8Chunk(&h.stderrPending, nil, true)
-		h.stdout.WriteString(stdoutFlush)
-		h.stderr.WriteString(stderrFlush)
+		if !h.discardOutput {
+			h.stdout.WriteString(stdoutFlush)
+			h.stderr.WriteString(stderrFlush)
+		}
 		h.result = CommandResult{
 			Stdout:   h.stdout.String(),
 			Stderr:   h.stderr.String(),
@@ -391,6 +407,7 @@ type commandOptions struct {
 	stdinSet       bool
 	timeout        time.Duration
 	requestTimeout time.Duration
+	discardOutput  bool
 	onStdout       func(string)
 	onStderr       func(string)
 }
@@ -440,6 +457,11 @@ func WithStdoutHandler(fn func(string)) CommandOption {
 
 func WithStderrHandler(fn func(string)) CommandOption {
 	return func(o *commandOptions) { o.onStderr = fn }
+}
+
+// WithRetainOutput controls whether stdout and stderr are accumulated in CommandResult (default true); streaming is unaffected.
+func WithRetainOutput(retain bool) CommandOption {
+	return func(o *commandOptions) { o.discardOutput = !retain }
 }
 
 func commandOptionsFrom(opts ...CommandOption) commandOptions {

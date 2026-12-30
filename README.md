@@ -278,10 +278,14 @@ if err != nil {
 fmt.Println(result.Stdout)
 ```
 
-后台执行并流式读取输出：
+后台执行并流式读取输出（不在句柄中累计 stdout 和 stderr）：
 
 ```go
-handle, err := sandbox.Commands.Start(ctx, "for i in 1 2 3; do echo tick-$i; sleep 1; done")
+handle, err := sandbox.Commands.Start(
+	ctx,
+	"for i in 1 2 3; do echo tick-$i; sleep 1; done",
+	e2b.WithRetainOutput(false),
+)
 if err != nil {
 	return err
 }
@@ -294,6 +298,10 @@ if err != nil {
 }
 fmt.Println("exit:", result.ExitCode)
 ```
+
+默认会累计 stdout 和 stderr。`Start` 和 `Run` 都支持 `WithRetainOutput(false)`：`Next()` 和输出回调仍会收到每段输出，但最终结果的 `Stdout` 和 `Stderr` 为空字符串，退出码及错误处理不变。`Run` 使用 `WithStdoutHandler` 和 `WithStderrHandler` 设置回调。
+
+`Disconnect()` 只断开订阅，不会终止命令。重新连接时，可用 `sandbox.Commands.ConnectWithOptions(ctx, pid, e2b.WithRetainOutput(false))` 让新句柄也不累计输出；原有 `Connect` 仍按默认行为保留输出。
 
 向进程 stdin 发送数据：
 
